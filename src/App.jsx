@@ -1,6 +1,29 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const STORAGE_KEY = 'sullivan-solutions-project-tracker-v3';
+const STORE_VERSION = 1;
+
+function getDesktopApi() {
+  if (typeof window !== 'undefined' && window.trackerDesktop) {
+    return window.trackerDesktop;
+  }
+  return null;
+}
+
+function buildStorePayload(projects) {
+  return {
+    version: STORE_VERSION,
+    projects,
+    lastSavedAt: new Date().toISOString(),
+  };
+}
+
+function formatSavedAt(value) {
+  if (!value) return 'Not saved yet';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Not saved yet';
+  return date.toLocaleString();
+}
 
 const STATUS_OPTIONS = [
   'New Request',
@@ -231,6 +254,10 @@ function Pill({ children, tone = 'neutral' }) {
 }
 
 export default function App() {
+  const desktopApi = useMemo(() => getDesktopApi(), []);
+  const saveTimeoutRef = useRef(null);
+  const formRef = useRef(null);
+
   const [projects, setProjects] = useState([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
@@ -242,21 +269,20 @@ export default function App() {
   const [draggedId, setDraggedId] = useState(null);
   const [activeView, setActiveView] = useState('dashboard');
   const [form, setForm] = useState(EMPTY_PROJECT);
-  const formRef = useRef(null);
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [lastSavedAt, setLastSavedAt] = useState('');
+  const [appVersion, setAppVersion] = useState('');
+  const [updateStatus, setUpdateStatus] = useState({
+    type: 'idle',
+    message: '',
+    version: '',
+    progress: 0,
+  });
 
   useEffect(() => {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setProjects(parsed);
-          return;
-        }
-      } catch (error) {
-        console.error('Failed to parse saved projects:', error);
-      }
-    }
+    let mounted = true;
 
     const demoProjects = [
       {
@@ -310,12 +336,98 @@ export default function App() {
       },
     ];
 
-    setProjects(demoProjects);
-  }, []);
+    async function boot() {
+      try {
+        if (!desktopApi) {
+          const saved = localStorage.getItem(STORAGE_KEY);
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed)) {
+              if (mounted) {
+                setProjects(parsed);
+                setLastSavedAt(new Date().toISOString());
+                setIsHydrated(true);
+              }
+              return;
+            }
+          }
+
+          if (mounted) {
+            setProjects(demoProjects);
+            setIsHydrated(true);
+          }
+          return;
+        }
+
+        const [meta, store] = await Promise.all([
+          desktopApi.getMeta(),
+          desktopApi.loadStore(),
+        ]);
+
+        if (!mounted) return;
+
+        const loadedProjects = Array.isArray(store?.projects) ? store.projects : [];
+        const nextProjects = loadedProjects.length > 0 ? loadedProjects : demoProjects;
+
+        setAppVersion(meta?.version || '');
+        setProjects(nextProjects);
+        setLastSavedAt(store?.lastSavedAt || '');
+        setIsHydrated(true);
+      } catch (error) {
+        console.error('Failed to boot app:', error);
+        if (mounted) {
+          setSaveError('Could not load saved projects.');
+          setProjects(demoProjects);
+          setIsHydrated(true);
+        }
+      }
+    }
+
+    boot();
+
+    return () => {
+      mounted = false;
+    };
+  }, [desktopApi]);
+
+  const saveProjectsNow = useCallback(async (nextProjects) => {
+    try {
+      setIsSaving(true);
+      setSaveError('');
+
+      if (!desktopApi) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextProjects));
+        setLastSavedAt(new Date().toISOString());
+        return;
+      }
+
+      const saved = await desktopApi.saveStore(buildStorePayload(nextProjects));
+      setLastSavedAt(saved?.lastSavedAt || new Date().toISOString());
+    } catch (error) {
+      console.error('Failed to save projects:', error);
+      setSaveError('Save failed. Export a backup.');
+    } finally {
+      setIsSaving(false);
+    }
+  }, [desktopApi]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
-  }, [projects]);
+    if (!isHydrated) return;
+
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+    }
+
+    saveTimeoutRef.current = setTimeout(() => {
+      saveProjectsNow(projects);
+    }, 250);
+
+    return () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+      }
+    };
+  }, [projects, isHydrated, saveProjectsNow]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -416,6 +528,77 @@ export default function App() {
 
     return sorted;
   }, [projects, search, statusFilter, priorityFilter, paymentFilter, sortBy]);
+
+  const handleExportBackup = useCallback(async () => {
+    try {
+      setSaveError('');
+      const payload = buildStorePayload(projects);
+
+      if (!desktopApi) {
+        const blob = new Blob([JSON.stringify(payload, null, 2)], {
+          type: 'application/json',
+        });
+        const url = URL.createObjectURL(blob);
+        const anchorEl = document.createElement('a');
+        anchorEl.href = url;
+        anchorEl.download = 'sullivan-tracker-backup.json';
+        anchorEl.click();
+        URL.revokeObjectURL(url);
+        return;
+      }
+
+      await desktopApi.exportBackup(payload);
+    } catch (error) {
+      console.error('Export failed:', error);
+      setSaveError('Export failed.');
+    }
+  }, [desktopApi, projects]);
+
+  const handleImportBackup = useCallback(async () => {
+    try {
+      setSaveError('');
+
+      if (!desktopApi) {
+        setSaveError('Import backup works in the desktop app only.');
+        return;
+      }
+
+      const result = await desktopApi.importBackup();
+      if (!result || result.canceled) return;
+
+      setProjects(Array.isArray(result.store?.projects) ? result.store.projects : []);
+      setLastSavedAt(result.store?.lastSavedAt || '');
+    } catch (error) {
+      console.error('Import failed:', error);
+      setSaveError('Import failed.');
+    }
+  }, [desktopApi]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!desktopApi) return;
+
+    const result = await desktopApi.installUpdate();
+    if (!result?.ok) {
+      setUpdateStatus((current) => ({
+        ...current,
+        type: 'error',
+        message: result?.message || 'No downloaded update is ready yet.',
+      }));
+    }
+  }, [desktopApi]);
+
+  useEffect(() => {
+    if (!desktopApi) return undefined;
+
+    return desktopApi.onUpdateStatus((payload) => {
+      setUpdateStatus({
+        type: payload?.type || 'idle',
+        message: payload?.message || '',
+        version: payload?.version || '',
+        progress: payload?.progress || 0,
+      });
+    });
+  }, [desktopApi]);
 
   function resetForm() {
     setForm(EMPTY_PROJECT);
@@ -947,6 +1130,28 @@ export default function App() {
           gap: 12px;
           flex-wrap: wrap;
           margin-top: 24px;
+        }
+
+        .update-strip {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 10px;
+          align-items: center;
+          margin-top: 16px;
+          padding: 12px;
+          border-radius: 18px;
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          background: rgba(255, 255, 255, 0.045);
+        }
+
+        .update-strip__meta {
+          font-size: 12px;
+          color: var(--text-2);
+          line-height: 1.4;
+        }
+
+        .update-strip__meta--error {
+          color: #ffd0d0;
         }
 
         .button,
@@ -1552,6 +1757,41 @@ export default function App() {
                   <button className="button-secondary" type="button" onClick={() => setActiveView('projects')}>
                     View Project Board
                   </button>
+                </div>
+
+                <div className="update-strip">
+                  <button className="button-secondary" type="button" onClick={handleExportBackup}>
+                    Export Backup JSON
+                  </button>
+                  <button className="button-secondary" type="button" onClick={handleImportBackup}>
+                    Import Backup JSON
+                  </button>
+
+                  <div className="update-strip__meta">Last saved: {formatSavedAt(lastSavedAt)}</div>
+
+                  {appVersion ? (
+                    <div className="update-strip__meta">App v{appVersion}</div>
+                  ) : null}
+
+                  {isSaving ? (
+                    <div className="update-strip__meta">Saving...</div>
+                  ) : null}
+
+                  {updateStatus.message ? (
+                    <div className={`update-strip__meta ${updateStatus.type === 'error' ? 'update-strip__meta--error' : ''}`}>
+                      {updateStatus.message}
+                    </div>
+                  ) : null}
+
+                  {saveError ? (
+                    <div className="update-strip__meta update-strip__meta--error">{saveError}</div>
+                  ) : null}
+
+                  {updateStatus.type === 'downloaded' ? (
+                    <button className="button" type="button" onClick={handleInstallUpdate}>
+                      Restart to Install Update
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
